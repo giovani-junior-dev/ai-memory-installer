@@ -10,8 +10,8 @@ Dois scripts, idempotentes, `curl | bash`:
 
 | Script | Onde roda | O que faz |
 | --- | --- | --- |
-| `install-server.sh` | VPS Ubuntu do aluno | Docker + cloudflared + wrapper, sobe ai-memory via compose oficial, hardening (chave SSH → senha off → UFW → fail2ban) |
-| `install-client.sh` | Máquina do aluno | Wrapper + env vars + `install-mcp`/`install-hooks` por agente |
+| `install-server.sh` | VPS Ubuntu do aluno | Docker + cloudflared, sobe ai-memory via compose oficial com **versão fixa**, hardening (chave SSH → senha off → UFW → fail2ban). `--upgrade` atualiza com backup antes |
+| `install-client.sh` | Máquina do aluno (Linux/macOS) | **Binário nativo** (install.sh oficial, checksum verificado, sem Docker) + env vars + `install-mcp`/`install-hooks` por agente + teste de conexão |
 
 ---
 
@@ -48,6 +48,22 @@ curl -fsSL https://raw.githubusercontent.com/giovani-junior-dev/ai-memory-instal
 
 Quer só ver o que faria sem executar? `... | bash -s -- --dry-run`.
 
+A versão do ai-memory fica **fixa** (nunca `:latest`): por padrão a última release no
+momento da instalação, ou a que você pedir com `--version 3.7.4` / `AI_MEMORY_VERSION`.
+Ela é gravada em `/opt/ai-memory/docker/compose.version.yml`.
+
+### Atualizar o servidor depois
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/giovani-junior-dev/ai-memory-installer/main/install-server.sh | bash -s -- --upgrade
+# ou uma versão específica: ... | bash -s -- --upgrade --version 3.7.4
+```
+
+O `--upgrade` faz backup com a versão **atual** (`ai-memory backup` dentro do volume, em
+`/data/backups/pre-upgrade-*.tar.gz`), troca a versão e espera o healthcheck (até 10 min:
+a primeira subida pode migrar o schema do banco). **A migração não tem volta**: o backup é o
+caminho de retorno. Depois, em cada cliente, rode `ai-memory upgrade` para regravar os hooks.
+
 No final ele imprime URL, token e o comando do client. **Guarde o token.**
 
 ### Ação manual no dashboard (obrigatória)
@@ -79,11 +95,19 @@ AI_MEMORY_AUTH_TOKEN=<token> \
 curl -fsSL https://raw.githubusercontent.com/giovani-junior-dev/ai-memory-installer/main/install-client.sh | bash -s -- --yes --agents claude-code,grok
 ```
 
-Teste:
+O script instala o binário nativo em `~/.local/lib/ai-memory` (link em `~/.local/bin/ai-memory`),
+sem sudo e sem Docker. Se achar o wrapper Docker antigo no lugar, move para
+`~/.local/bin/ai-memory.docker-wrapper.bak`. Versão específica: `--version 3.7.4`.
+No fim ele testa a conexão sozinho. Para testar de novo:
 
 ```bash
 ai-memory status
 ```
+
+Windows: use o instalador oficial em PowerShell
+(`irm https://github.com/akitaonrails/ai-memory/releases/latest/download/install.ps1 | iex`) ou WSL.
+
+Atualizar o cliente depois: `ai-memory upgrade`.
 
 ---
 

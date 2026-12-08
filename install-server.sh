@@ -10,8 +10,13 @@
 # e SÓ DEPOIS desliga senha. Se o teste falhar, não desliga senha (evita lockout).
 #
 # Flags:
-#   --yes       não-interativo (usa variáveis de ambiente já definidas)
-#   --dry-run   imprime o plano de ações sem executar nada
+#   --yes            não-interativo (usa variáveis de ambiente já definidas)
+#   --dry-run        imprime o plano de ações sem executar nada
+#   --version X.Y.Z  versão da imagem (padrão: AI_MEMORY_VERSION ou a última release)
+#   --upgrade        servidor já instalado: backup + troca de versão + sobe de novo
+#
+# A versão fica fixa (nunca :latest) num override do compose:
+#   /opt/ai-memory/docker/compose.version.yml
 #
 set -euo pipefail
 
@@ -22,12 +27,15 @@ REPO_URL="https://github.com/akitaonrails/ai-memory.git"
 APP_DIR="/opt/ai-memory"
 ENV_FILE="${APP_DIR}/docker/.env.production"
 COMPOSE_FILE="${APP_DIR}/docker/compose.tls.cloudflared.yml"
-WRAPPER_URL="https://github.com/akitaonrails/ai-memory/releases/latest/download/ai-memory-wrapper"
+VERSION_FILE="${APP_DIR}/docker/compose.version.yml"
+IMAGE_REPO="akitaonrails/ai-memory"
 TOKEN_FILE="/root/.ai-memory-token"
 
 DRY_RUN=0
 ASSUME_YES=0
+UPGRADE=0
 HARDEN=1
+VERSION="${AI_MEMORY_VERSION:-}"
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -43,7 +51,8 @@ ask() {
     printf '%s\n' "$default"
     return
   fi
-  read -r -p "$(printf '\033[1;36m[?]\033[0m %s [%s]: ' "$prompt" "$default")" ans
+  # curl | bash: stdin é o script, então lê do terminal.
+  read -r -p "$(printf '\033[1;36m[?]\033[0m %s [%s]: ' "$prompt" "$default")" ans </dev/tty
   printf '%s\n' "${ans:-$default}"
 }
 
@@ -62,6 +71,7 @@ preflight() {
   fi
 
   command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl; }
+  command -v git  >/dev/null || { apt-get update -qq && apt-get install -y -qq git; }
   curl -fsSL -o /dev/null https://github.com >/dev/null 2>&1 || die "sem acesso à internet"
 }
 
@@ -69,7 +79,7 @@ detect_state() {
   log "Estado detectado:"
   printf '  %-28s %s\n' "docker:"      "$(command -v docker     >/dev/null 2>&1 && echo instalado || echo ausente)"
   printf '  %-28s %s\n' "cloudflared:" "$(command -v cloudflared >/dev/null 2>&1 && echo instalado || echo ausente)"
-  printf '  %-28s %s\n' "wrapper ai-memory:" "$(command -v ai-memory >/dev/null 2>&1 && echo instalado || echo ausente)"
+  printf '  %-28s %s\n' "imagem em uso:" "$(docker inspect -f '{{.Config.Image}}' ai-memory 2>/dev/null || echo 'nenhuma')"
   printf '  %-28s %s\n' "repo clonado:" "$([ -d "$APP_DIR/.git" ] && echo sim || echo nao)"
   printf '  %-28s %s\n' "chave ed25519:" "$([ -f "$HOME/.ssh/id_ed25519" ] && echo existe || echo ausente)"
   printf '  %-28s %s\n' "token gerado:" "$([ -f "$TOKEN_FILE" ] && echo existe || echo ausente)"
@@ -81,7 +91,7 @@ print_plan() {
   cat <<'EOF'
   1. Instalar Docker (get.docker.com)          [pula se já existe]
   2. Instalar cloudflared (pkg.cloudflare.com) [pula se já existe]
-  3. Instalar wrapper ai-memory -> /usr/local/bin
+  3. Resolver versão (fixa, nunca :latest) -> docker/compose.version.yml
   4. Clonar/atualizar repo em /opt/ai-memory
   5. Gerar token de auth -> /root/.ai-memory-token (600)
   6. Escrever docker/.env.production (token, allowed hosts, tunnel token)
@@ -128,14 +138,28 @@ install_cloudflared() {
   apt-get install -y -qq cloudflared
 }
 
-install_wrapper() {
-  if command -v ai-memory >/dev/null 2>&1; then log "wrapper ai-memory já instalado"; return; fi
-  log "instalando wrapper ai-memory..."
-  local tmp
-  tmp="$(mktemp -d)"
-  curl -fsSL "$WRAPPER_URL" -o "$tmp/ai-memory-wrapper"
-  install -m 0755 "$tmp/ai-memory-wrapper" /usr/local/bin/ai-memory
-  rm -rf "$tmp"
+# Versão: --version / AI_MEMORY_VERSION, senão a tag da última release.
+resolve_version() {
+  if [ -z "$VERSION" ]; then
+    VERSION="$(curl -fsSL https://api.github.com/repos/akitaonrails/ai-memory/releases/latest \
+      | sed -n 's/.*"tag_name": *"v\{0,1\}\([^"]*\)".*/\1/p' | head -1)"
+  fi
+  VERSION="${VERSION#v}"
+  [ -n "$VERSION" ] || die "não consegui descobrir a última versão; passe --version X.Y.Z"
+  log "versão do ai-memory: $VERSION"
+}
+
+write_version_override() {
+  cat > "$VERSION_FILE" <<EOF
+# Gerado por install-server.sh — fixa a versão da imagem (o compose oficial usa :latest).
+services:
+  ai-memory:
+    image: ${IMAGE_REPO}:${VERSION}
+EOF
+}
+
+compose() {
+  docker compose -f "$COMPOSE_FILE" -f "$VERSION_FILE" --env-file "$ENV_FILE" "$@"
 }
 
 clone_repo() {
@@ -159,7 +183,8 @@ generate_token() {
     return
   fi
   log "gerando token de auth..."
-  TOKEN="$(ai-memory generate-auth-token)"
+  TOKEN="$(docker run --rm "${IMAGE_REPO}:${VERSION}" generate-auth-token | tr -d '\r\n')"
+  [ -n "$TOKEN" ] || die "falha ao gerar token"
   printf '%s\n' "$TOKEN" > "$TOKEN_FILE"
   chmod 600 "$TOKEN_FILE"
 }
@@ -176,20 +201,63 @@ EOF
 }
 
 compose_up() {
-  log "subindo stack (projeto ai-memory-cloudflared)..."
-  docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" up -d
+  log "subindo stack (projeto ai-memory-cloudflared, versão $VERSION)..."
+  write_version_override
+  compose pull ai-memory
+  compose up -d
 }
 
+# A 1ª subida de uma versão nova pode migrar o banco por minutos: espera até 10 min.
 verify_local() {
-  log "aguardando healthcheck..."
-  for _ in $(seq 1 20); do
-    if docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" ps 2>/dev/null | grep -q 'healthy'; then
-      log "container ai-memory saudável."
+  log "aguardando healthcheck (migração de schema pode levar alguns minutos)..."
+  local s=""
+  for _ in $(seq 1 120); do
+    s="$(docker inspect -f '{{.State.Health.Status}}' ai-memory 2>/dev/null || true)"
+    if [ "$s" = healthy ]; then
+      log "container ai-memory saudável ($(docker exec ai-memory ai-memory --version))."
       return
     fi
     sleep 5
   done
-  warn "healthcheck não passou em 100s — veja: docker compose -f $COMPOSE_FILE logs"
+  warn "healthcheck não passou em 10 min (status: ${s:-?}) — veja: docker logs ai-memory"
+}
+
+# O backup vai para dentro do volume: precisa de espaço livre >= tamanho de /data.
+check_backup_space() {
+  local need avail
+  need="$(docker exec ai-memory du -sk /data | cut -f1)"
+  avail="$(df -Pk "$(docker info -f '{{.DockerRootDir}}')" | awk 'NR==2{print $4}')"
+  if [ "$avail" -le "$need" ]; then
+    die "espaço livre ($((avail / 1024)) MB) menor que /data ($((need / 1024)) MB): libere disco antes do upgrade"
+  fi
+}
+
+# Mantém só os 2 backups pre-upgrade mais recentes.
+prune_upgrade_backups() {
+  docker exec ai-memory sh -c 'ls -1t /data/backups/pre-upgrade-*.tar.gz 2>/dev/null | tail -n +3 | xargs -r rm -f'
+}
+
+# Upgrade: backup com o binário ANTIGO (a migração de schema não tem volta).
+upgrade() {
+  [ -f "$ENV_FILE" ] || die "$ENV_FILE não existe: rode a instalação normal primeiro"
+  docker inspect ai-memory >/dev/null 2>&1 || die "container ai-memory não encontrado"
+  local current backup
+  current="$(docker inspect -f '{{.Config.Image}}' ai-memory)"
+  if [ "$current" = "${IMAGE_REPO}:${VERSION}" ]; then
+    log "já está em $VERSION. Nada a fazer."
+    return
+  fi
+  log "upgrade: $current -> ${IMAGE_REPO}:${VERSION}"
+  check_backup_space
+  backup="/data/backups/pre-upgrade-$(date -u +%Y%m%d-%H%M%S).tar.gz"
+  log "backup com a versão atual em $backup (dentro do volume)..."
+  docker exec ai-memory mkdir -p /data/backups
+  docker exec ai-memory ai-memory backup --to "$backup" || die "backup falhou: upgrade cancelado"
+  clone_repo
+  compose_up
+  verify_local
+  prune_upgrade_backups
+  log "upgrade feito. Clientes: rodem 'ai-memory upgrade' (ou install-client.sh) para regravar os hooks."
 }
 
 # ---------------------------------------------------------------------------
@@ -267,9 +335,10 @@ summary() {
 
   Na máquina do aluno:
     curl -fsSL https://raw.githubusercontent.com/giovani-junior-dev/ai-memory-installer/main/install-client.sh | bash
-    (ou instale o wrapper e rode: ai-memory install-mcp/install-hooks)
 
-  Ver status:   docker compose -f ${COMPOSE_FILE} logs
+  Versão:       ${VERSION} (fixa em ${VERSION_FILE})
+  Atualizar:    curl -fsSL https://raw.githubusercontent.com/giovani-junior-dev/ai-memory-installer/main/install-server.sh | bash -s -- --upgrade
+  Ver status:   docker logs ai-memory
 ============================================================
 EOF
 }
@@ -282,6 +351,8 @@ main() {
     case "$1" in
       --yes)     ASSUME_YES=1 ;;
       --dry-run) DRY_RUN=1 ;;
+      --upgrade) UPGRADE=1 ;;
+      --version) VERSION="${2:?--version precisa de valor}"; shift ;;
       *) die "flag desconhecida: $1" ;;
     esac
     shift
@@ -295,10 +366,16 @@ main() {
     exit 0
   fi
 
+  resolve_version
+
+  if [ "$UPGRADE" = 1 ]; then
+    upgrade
+    exit 0
+  fi
+
   prompt_inputs
   install_docker
   install_cloudflared
-  install_wrapper
   clone_repo
   generate_token
   write_env
