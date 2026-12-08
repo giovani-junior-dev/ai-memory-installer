@@ -222,6 +222,21 @@ verify_local() {
   warn "healthcheck não passou em 10 min (status: ${s:-?}) — veja: docker logs ai-memory"
 }
 
+# O backup vai para dentro do volume: precisa de espaço livre >= tamanho de /data.
+check_backup_space() {
+  local need avail
+  need="$(docker exec ai-memory du -sk /data | cut -f1)"
+  avail="$(df -Pk "$(docker info -f '{{.DockerRootDir}}')" | awk 'NR==2{print $4}')"
+  if [ "$avail" -le "$need" ]; then
+    die "espaço livre ($((avail / 1024)) MB) menor que /data ($((need / 1024)) MB): libere disco antes do upgrade"
+  fi
+}
+
+# Mantém só os 2 backups pre-upgrade mais recentes.
+prune_upgrade_backups() {
+  docker exec ai-memory sh -c 'ls -1t /data/backups/pre-upgrade-*.tar.gz 2>/dev/null | tail -n +3 | xargs -r rm -f'
+}
+
 # Upgrade: backup com o binário ANTIGO (a migração de schema não tem volta).
 upgrade() {
   [ -f "$ENV_FILE" ] || die "$ENV_FILE não existe: rode a instalação normal primeiro"
@@ -233,6 +248,7 @@ upgrade() {
     return
   fi
   log "upgrade: $current -> ${IMAGE_REPO}:${VERSION}"
+  check_backup_space
   backup="/data/backups/pre-upgrade-$(date -u +%Y%m%d-%H%M%S).tar.gz"
   log "backup com a versão atual em $backup (dentro do volume)..."
   docker exec ai-memory mkdir -p /data/backups
@@ -240,6 +256,7 @@ upgrade() {
   clone_repo
   compose_up
   verify_local
+  prune_upgrade_backups
   log "upgrade feito. Clientes: rodem 'ai-memory upgrade' (ou install-client.sh) para regravar os hooks."
 }
 
@@ -318,7 +335,6 @@ summary() {
 
   Na máquina do aluno:
     curl -fsSL https://raw.githubusercontent.com/giovani-junior-dev/ai-memory-installer/main/install-client.sh | bash
-    (ou instale o wrapper e rode: ai-memory install-mcp/install-hooks)
 
   Versão:       ${VERSION} (fixa em ${VERSION_FILE})
   Atualizar:    curl -fsSL https://raw.githubusercontent.com/giovani-junior-dev/ai-memory-installer/main/install-server.sh | bash -s -- --upgrade
