@@ -141,7 +141,8 @@ connect_agents() {
 
 check_connection() {
   log "testando conexão com o servidor..."
-  if ai-memory status >/dev/null 2>&1; then
+  # `status` exige o token root; uma chave de usuário passa pela chamada MCP.
+  if ai-memory status >/dev/null 2>&1      || ai-memory call memory_status '{"global":true}' >/dev/null 2>&1; then
     log "conexão OK."
   else
     warn "ai-memory status falhou. Confira URL e token e rode: ai-memory status"
