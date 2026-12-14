@@ -64,7 +64,7 @@ install_binary() {
     if [ -n "$VERSION" ]; then
       log "reinstalando na versão pedida ($VERSION)..."
     else
-      return
+      return 0
     fi
   elif [ -e "$BIN_DIR/ai-memory" ]; then
     # O install.sh oficial se recusa a sobrescrever o wrapper Docker antigo.
